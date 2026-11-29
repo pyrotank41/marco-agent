@@ -1,9 +1,14 @@
-export { MarcoAgent, BudgetExceededError, AgentAbortedError, normalizePrompt, type MarcoAgentOptions, type RunOptions, type AskResult, type StreamEvent, type BudgetConfig, type AgentPrompt } from './agent.js'
+export { MarcoAgent, BudgetExceededError, AgentAbortedError, normalizePrompt, type MarcoAgentOptions, type RunOptions, type AskResult, type TurnUsage, type CompactionRecord, type StreamEvent, type BudgetConfig, type AgentPrompt } from './agent.js'
 export {
   type CompactionConfig,
   type CompactionResult,
   type CompactionSummaryMeta,
   shouldCompact,
+  DEFAULT_SUMMARY_PROMPT,
+  effectiveTrigger,
+  estimateNextCallTokens,
+  findTailStart,
+  planCompaction,
   performCompaction,
   isCompactionSummary,
 } from './compaction.js'

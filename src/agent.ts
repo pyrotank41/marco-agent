@@ -1,7 +1,7 @@
-import { Harness, AnthropicProvider, type Tool, type Hooks, type ModelProvider, type ModelConfig, type Message, type ChunkEvent, type AssistantMessage, type UserMessageContentPart } from 'marco-harness'
+import { Harness, AnthropicProvider, type Tool, type Hooks, type ModelProvider, type ModelConfig, type Message, type AssistantMessage, type UserMessageContentPart } from 'marco-harness'
 import { currentTimeTool } from './tools/current-time.js'
 import { type Usage, type CostUsage, type PricingFunction, emptyUsage, addUsage, fromHarnessUsage, turnUsage, withCost } from './usage.js'
-import { type CompactionConfig, shouldCompact, performCompaction } from './compaction.js'
+import { type CompactionConfig, performCompaction, planCompaction, estimateNextCallTokens, effectiveTrigger } from './compaction.js'
 
 export type BudgetConfig = {
   maxInputTokensPerTurn?: number
@@ -24,8 +24,10 @@ export type MarcoAgentOptions = {
   maxIterations?: number
   pricing?: PricingFunction
   budget?: BudgetConfig
-  // Optional. Without it, no compaction happens. summaryModel and
-  // summaryPrompt are required when compaction is configured.
+  // Optional. Without it, no compaction happens. When set, the context is
+  // checked before EVERY model call (so a long single-turn tool run is
+  // compacted mid-turn). summaryModel defaults to this agent's model and
+  // summaryPrompt to DEFAULT_SUMMARY_PROMPT.
   compaction?: CompactionConfig
   /**
    * External AbortSignal that cancels the run. When fired, the in-flight
@@ -55,15 +57,40 @@ export type RunOptions = {
  */
 export type AgentPrompt = string | UserMessageContentPart[]
 
+/** Turn usage: summary calls are included in the base counters, and also
+ *  broken out in the compaction* fields. */
+export type TurnUsage = CostUsage & {
+  compactionInputTokens: number
+  compactionOutputTokens: number
+}
+
+/** One compaction performed during a turn. */
+export type CompactionRecord = {
+  /** Index into `turnMessages` the summary precedes. 0 = turn start. */
+  beforeTurnMessageIndex: number
+  summaryText: string
+  messagesRemoved: number
+  /** Tokens spent on the summary call(s). */
+  usage: { inputTokens: number; outputTokens: number }
+}
+
 export type AskResult = {
   text: string
   // Chain-of-thought, when the underlying model emitted reasoning tokens
   // (DeepSeek R1/V4-Pro, OpenAI o-series, etc.). Concatenation of all
   // assistant turns' reasoning content for this ask.
   reasoning?: string
+  // The live (possibly compacted) history after this turn. Persist this as
+  // the conversation's working memory.
   messages: Message[]
-  usage: CostUsage
-  // True when history was compacted before this turn. Absent otherwise.
+  // EVERY message appended during this turn, in order, including messages a
+  // mid-turn compaction later folded into a summary. Compaction summaries are
+  // not included. Archive this (plus `compactions`) as the transcript.
+  turnMessages: Message[]
+  // One entry per compaction this turn. Absent when none happened.
+  compactions?: CompactionRecord[]
+  usage: TurnUsage
+  // True when history was compacted during this turn. Absent otherwise.
   compacted?: boolean
 }
 
@@ -72,10 +99,17 @@ export type StreamEvent =
   | { type: 'reasoning'; text: string }
   | { type: 'tool_call_start'; id: string; name: string }
   | { type: 'tool_call_end'; id: string }
-  | { type: 'usage'; usage: CostUsage }
-  | { type: 'budget_exceeded'; reason: string; usage: CostUsage }
+  | { type: 'usage'; usage: TurnUsage }
+  | { type: 'budget_exceeded'; reason: string; usage: TurnUsage }
   | { type: 'compaction_start' }
-  | { type: 'compaction_end'; messagesRemoved: number; summaryTokens: number; summaryText: string }
+  | {
+      type: 'compaction_end'
+      messagesRemoved: number
+      summaryTokens: number
+      summaryText: string
+      // Set when the summary failed or was aborted; history was left unchanged.
+      error?: string
+    }
   | { type: 'done'; result: AskResult }
   | { type: 'aborted'; result: AskResult; reason?: string }
 
@@ -129,41 +163,16 @@ export class MarcoAgent {
     const ctrl = this.makeRunController(options.signal)
     this.currentRun = ctrl
 
-    const { text: promptText, content: promptContent } = normalizePrompt(prompt)
-
-    let workingHistory = history
-    let compacted = false
-    let compactionUsage = emptyUsage()
-
     try {
-      if (shouldCompact(history, promptText, this.options.compaction)) {
-        const c = await performCompaction(this.provider, history, this.options.compaction!, { signal: ctrl.signal })
-        workingHistory = c.history
-        compacted = c.compacted
-        compactionUsage = { ...emptyUsage(), inputTokens: c.usage.inputTokens, outputTokens: c.usage.outputTokens, modelCalls: 1 }
+      // ask() does not abort mid-turn on budget trips; the budget is asserted
+      // against total usage (summary calls included) once the turn ends.
+      const { status, abortReason, ask: finalResult } = await this.runTurn(prompt, history, ctrl.signal, () => undefined, false)
+
+      if (status === 'aborted') {
+        throw new AgentAbortedError(abortReason ?? 'aborted', finalResult)
       }
 
-      const harness = this.buildHarness(workingHistory, this.provider, () => undefined)
-      const result = await harness.run(
-        {
-          kind: 'user_message',
-          text: promptText,
-          ...(promptContent ? { content: promptContent } : {}),
-        },
-        { signal: ctrl.signal }
-      )
-      const turnTokens = turnUsage(result.messages, workingHistory.length)
-      const totalTokens = addUsage(compactionUsage, turnTokens)
-      const usage = withCost(totalTokens, this.model(), this.options.pricing)
-
-      const out = buildAskResult(result.messages, workingHistory.length, usage)
-      const finalResult: AskResult = compacted ? { ...out, compacted: true } : out
-
-      if (result.status === 'aborted') {
-        throw new AgentAbortedError(result.abortReason ?? 'aborted', finalResult)
-      }
-
-      this.assertWithinBudget(usage)
+      this.assertWithinBudget(finalResult.usage)
       return finalResult
     } finally {
       this.currentRun = null
@@ -182,88 +191,206 @@ export class MarcoAgent {
   }
 
   private async *streamInternal(prompt: AgentPrompt, history: Message[], signal: AbortSignal): AsyncGenerator<StreamEvent, void, unknown> {
-    const { text: promptText, content: promptContent } = normalizePrompt(prompt)
-    let workingHistory = history
-    let compacted = false
-    let compactionUsage = emptyUsage()
-
-    if (shouldCompact(history, promptText, this.options.compaction)) {
-      yield { type: 'compaction_start' }
-      const c = await performCompaction(this.provider, history, this.options.compaction!, { signal })
-      workingHistory = c.history
-      compacted = c.compacted
-      compactionUsage = { ...emptyUsage(), inputTokens: c.usage.inputTokens, outputTokens: c.usage.outputTokens, modelCalls: 1 }
-      yield { type: 'compaction_end', messagesRemoved: c.messagesRemoved, summaryTokens: c.usage.outputTokens, summaryText: c.summaryText }
-    }
-
-    const queue: ChunkEvent[] = []
+    const queue: StreamEvent[] = []
     let resolveWait: (() => void) | null = null
     let done = false
-    let runningUsage = compactionUsage
-    let budgetTrip: { reason: string; usage: CostUsage } | null = null
 
     const wake = (): void => {
       const r = resolveWait
       resolveWait = null
       r?.()
     }
+    const emit = (ev: StreamEvent): void => {
+      queue.push(ev)
+      wake()
+    }
 
+    const runPromise = this.runTurn(prompt, history, signal, emit, true)
+      .finally(() => { done = true; wake() })
+
+    while (!done || queue.length > 0) {
+      while (queue.length > 0) yield queue.shift()!
+      if (!done) await new Promise<void>((resolve) => { resolveWait = resolve })
+    }
+
+    const { status, abortReason, ask: finalResult } = await runPromise
+    if (status === 'aborted') {
+      yield { type: 'aborted', result: finalResult, reason: abortReason }
+    } else {
+      yield { type: 'done', result: finalResult }
+    }
+  }
+
+  /**
+   * One turn: compaction check before every model call, usage tracking, and
+   * result assembly. `emit` receives stream events as they happen (a no-op for
+   * ask()). `enforceBudget` makes a tripped budget abort before the next model
+   * call (stream mode).
+   */
+  private async runTurn(
+    prompt: AgentPrompt,
+    history: Message[],
+    signal: AbortSignal,
+    emit: (ev: StreamEvent) => void,
+    enforceBudget: boolean,
+  ): Promise<{ status: 'completed' | 'aborted' | 'errored'; abortReason?: string; ask: AskResult }> {
+    const { text: promptText, content: promptContent } = normalizePrompt(prompt)
+    const compaction = this.options.compaction
+    const agentModel = this.model()
+    const summaryModel = compaction?.summaryModel ?? agentModel
+
+    // Everything appended this turn (incl. messages later folded into a
+    // summary). `seenLen` is how much of the live list is already recorded.
+    const turnMessages: Message[] = []
+    let seenLen = history.length
+    const compactions: CompactionRecord[] = []
+    let compactionIn = 0
+    let compactionOut = 0
+    let compactionCalls = 0
+    let compactionDisabled = false
+    let modelUsage = emptyUsage()
+    let budgetTrip: { reason: string; usage: TurnUsage } | null = null
+
+    const overheadChars = this.estimateOverheadChars()
+
+    const snapshot = (): TurnUsage => {
+      const compUsage: Usage = { ...emptyUsage(), inputTokens: compactionIn, outputTokens: compactionOut, modelCalls: compactionCalls }
+      const total = addUsage(modelUsage, compUsage)
+      const costUsd = withCost(modelUsage, agentModel, this.options.pricing).costUsd
+        + withCost(compUsage, summaryModel, this.options.pricing).costUsd
+      return { ...total, costUsd, compactionInputTokens: compactionIn, compactionOutputTokens: compactionOut }
+    }
+
+    const noteUsage = (): void => {
+      const usage = snapshot()
+      emit({ type: 'usage', usage })
+      const trip = this.checkBudget(usage)
+      if (trip && !budgetTrip) {
+        budgetTrip = { reason: trip, usage }
+        emit({ type: 'budget_exceeded', reason: trip, usage })
+      }
+    }
+
+    // Tee the provider so stream events and per-call usage are observed as
+    // the harness consumes the model's output.
     const innerProvider = this.provider
     const tee: ModelProvider = {
       async *stream(messages, tools, config, opts) {
-        for await (const event of innerProvider.stream(messages, tools, config, opts)) {
-          queue.push(event)
-          wake()
-          yield event
+        for await (const ev of innerProvider.stream(messages, tools, config, opts)) {
+          if (ev.type === 'text_delta') emit({ type: 'text', text: ev.text })
+          else if (ev.type === 'reasoning_delta') emit({ type: 'reasoning', text: ev.text })
+          else if (ev.type === 'tool_call_start') emit({ type: 'tool_call_start', id: ev.id, name: ev.name })
+          else if (ev.type === 'tool_call_end') emit({ type: 'tool_call_end', id: ev.id })
+          else if (ev.type === 'message_end') {
+            modelUsage = addUsage(modelUsage, fromHarnessUsage((ev.message as AssistantMessage).usage))
+            noteUsage()
+          }
+          yield ev
         }
       },
     }
 
-    const harness = this.buildHarness(workingHistory, tee, () => budgetTrip?.reason)
-    const runPromise = harness
-      .run(
-        {
-          kind: 'user_message',
-          text: promptText,
-          ...(promptContent ? { content: promptContent } : {}),
-        },
-        { signal }
-      )
-      .finally(() => { done = true; wake() })
+    const budgetBlocks = (): boolean =>
+      enforceBudget && budgetTrip !== null && this.options.budget?.onExceeded !== 'warn'
 
-    while (!done || queue.length > 0) {
-      while (queue.length > 0) {
-        const ev = queue.shift()!
-        if (ev.type === 'text_delta') yield { type: 'text', text: ev.text }
-        else if (ev.type === 'reasoning_delta') yield { type: 'reasoning', text: ev.text }
-        else if (ev.type === 'tool_call_start') yield { type: 'tool_call_start', id: ev.id, name: ev.name }
-        else if (ev.type === 'tool_call_end') yield { type: 'tool_call_end', id: ev.id }
-        else if (ev.type === 'message_end') {
-          const callUsage = fromHarnessUsage((ev.message as AssistantMessage).usage)
-          runningUsage = addUsage(runningUsage, callUsage)
-          const costUsage = withCost(runningUsage, this.model(), this.options.pricing)
-          yield { type: 'usage', usage: costUsage }
-          const trip = this.checkBudget(costUsage)
-          if (trip) {
-            budgetTrip = { reason: trip, usage: costUsage }
-            yield { type: 'budget_exceeded', reason: trip, usage: costUsage }
+    const userHooks = this.options.hooks ?? {}
+    const hooks: Hooks = {
+      ...userHooks,
+      beforeModelCall: async (input) => {
+        turnMessages.push(...input.messages.slice(seenLen))
+        seenLen = input.messages.length
+        let messages = input.messages
+
+        // Budget guard: a trip from earlier calls rejects the next one.
+        if (budgetBlocks()) return { messages, abort: true }
+
+        // Compaction check before EVERY model call.
+        if (
+          compaction &&
+          !compactionDisabled &&
+          estimateNextCallTokens(messages, overheadChars) > effectiveTrigger(compaction) &&
+          planCompaction(messages, compaction)
+        ) {
+          emit({ type: 'compaction_start' })
+          try {
+            const c = await performCompaction(innerProvider, messages, compaction, { signal, defaultModel: agentModel })
+            if (signal.aborted) throw new Error('aborted')
+            if (c.compacted) {
+              compactions.push({
+                // Turn-start compaction sits before the new user message.
+                beforeTurnMessageIndex: input.iteration === 0 ? 0 : turnMessages.length,
+                summaryText: c.summaryText,
+                messagesRemoved: c.messagesRemoved,
+                usage: { inputTokens: c.usage.inputTokens, outputTokens: c.usage.outputTokens },
+              })
+              compactionIn += c.usage.inputTokens
+              compactionOut += c.usage.outputTokens
+              compactionCalls += c.modelCalls
+              messages = c.history
+              seenLen = messages.length
+              emit({ type: 'compaction_end', messagesRemoved: c.messagesRemoved, summaryTokens: c.usage.outputTokens, summaryText: c.summaryText })
+              // Budgets are checked after summary calls too.
+              noteUsage()
+              if (budgetBlocks()) return { messages, abort: true }
+            }
+          } catch (err) {
+            // Abort or summary failure: history stays as it was and the turn
+            // continues (an abort is then honored by the harness itself).
+            if (!signal.aborted) compactionDisabled = true
+            emit({
+              type: 'compaction_end',
+              messagesRemoved: 0,
+              summaryTokens: 0,
+              summaryText: '',
+              error: signal.aborted ? 'aborted' : err instanceof Error ? err.message : String(err),
+            })
           }
         }
-      }
-      if (!done) await new Promise<void>((resolve) => { resolveWait = resolve })
+
+        if (userHooks.beforeModelCall) {
+          const out = await userHooks.beforeModelCall({ ...input, messages })
+          if (!out.abort) seenLen = out.messages.length
+          return out
+        }
+        return { messages }
+      },
     }
 
-    const result = await runPromise
-    const turnTokens = turnUsage(result.messages, workingHistory.length)
-    const totalTokens = addUsage(compactionUsage, turnTokens)
-    const finalUsage = withCost(totalTokens, this.model(), this.options.pricing)
-    const out = buildAskResult(result.messages, workingHistory.length, finalUsage)
-    const finalResult: AskResult = compacted ? { ...out, compacted: true } : out
-    if (result.status === 'aborted') {
-      yield { type: 'aborted', result: finalResult, reason: result.abortReason }
-    } else {
-      yield { type: 'done', result: finalResult }
+    const harness = this.buildHarness(history, tee, hooks)
+    const result = await harness.run(
+      {
+        kind: 'user_message',
+        text: promptText,
+        ...(promptContent ? { content: promptContent } : {}),
+      },
+      { signal }
+    )
+    turnMessages.push(...result.messages.slice(seenLen))
+
+    // Usage and reasoning come from this turn's messages, not from slicing
+    // the live history (which compaction reshuffles).
+    modelUsage = turnUsage(turnMessages, 0)
+    const usage = snapshot()
+    const reasoning = extractTurnReasoning(turnMessages)
+    const ask: AskResult = {
+      text: extractFinalText(turnMessages),
+      ...(reasoning !== undefined && { reasoning }),
+      messages: result.messages,
+      turnMessages,
+      ...(compactions.length > 0 && { compactions, compacted: true as const }),
+      usage,
     }
+    return { status: result.status, abortReason: result.abortReason, ask }
+  }
+
+  // Rough size of content sent on every call but not part of `messages`
+  // (system prompt + tool specs). Only used for the no-measurement estimate.
+  private estimateOverheadChars(): number {
+    let n = (this.options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT).length
+    for (const t of this.options.tools ?? [currentTimeTool]) {
+      try { n += t.name.length + t.description.length + JSON.stringify(t.inputJsonSchema).length } catch { /* ignore */ }
+    }
+    return n
   }
 
   /**
@@ -304,27 +431,12 @@ export class MarcoAgent {
     if (trip && this.options.budget?.onExceeded !== 'warn') throw new BudgetExceededError(trip, usage)
   }
 
-  private buildHarness(initialMessages: Message[], provider: ModelProvider, getBudgetTrip: () => string | undefined): Harness {
+  private buildHarness(initialMessages: Message[], provider: ModelProvider, hooks: Hooks): Harness {
     const modelConfig: ModelConfig = {
       model: this.model(),
       maxTokens: this.options.maxTokens ?? 4096,
       systemPrompt: this.options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
       ...(this.options.temperature !== undefined && { temperature: this.options.temperature }),
-    }
-
-    // Budget guard: runs before each model call. If the previous calls in this
-    // turn pushed us past the budget, reject the next call so the harness stops.
-    const userHooks = this.options.hooks ?? {}
-    const hooks: Hooks = {
-      ...userHooks,
-      beforeModelCall: async (input) => {
-        const trip = getBudgetTrip()
-        if (trip && this.options.budget?.onExceeded !== 'warn') {
-          return { messages: input.messages, abort: true }
-        }
-        if (userHooks.beforeModelCall) return await userHooks.beforeModelCall(input)
-        return { messages: input.messages }
-      },
     }
 
     return new Harness({
@@ -348,26 +460,15 @@ function extractFinalText(messages: Message[]): string {
   return ''
 }
 
-// Concatenates reasoning across all assistant messages in the current turn
-// (i.e. those after `historyLength`). Returns undefined if no reasoning was
-// emitted, so the AskResult.reasoning field is absent rather than empty.
-function extractTurnReasoning(messages: Message[], historyLength: number): string | undefined {
+// Concatenates reasoning across all assistant messages in the current turn.
+// Returns undefined if no reasoning was emitted, so AskResult.reasoning is
+// absent rather than empty.
+function extractTurnReasoning(turnMessages: Message[]): string | undefined {
   const parts: string[] = []
-  for (let i = historyLength; i < messages.length; i++) {
-    const msg = messages[i]
+  for (const msg of turnMessages) {
     if (msg.role === 'assistant' && msg.reasoning) parts.push(msg.reasoning)
   }
   return parts.length > 0 ? parts.join('\n\n') : undefined
-}
-
-function buildAskResult(messages: Message[], historyLength: number, usage: CostUsage): AskResult {
-  const reasoning = extractTurnReasoning(messages, historyLength)
-  return {
-    text: extractFinalText(messages),
-    ...(reasoning !== undefined && { reasoning }),
-    messages,
-    usage,
-  }
 }
 
 /**
