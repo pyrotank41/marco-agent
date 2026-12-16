@@ -45,6 +45,12 @@ Tool results (and tool-call inputs) in the summarized prefix are truncated to ab
 
 `DEFAULT_SUMMARY_PROMPT` is generic: it preserves decisions, open tasks and commitments, identifiers, paths and links, what is waiting on whom, and user preferences, and keeps pointers so older detail can be found by searching a transcript. Pass your own `summaryPrompt` for a domain-specific summary.
 
+## Transforming the kept messages
+
+`transformKept(kept, { signal })` is an optional async hook called once per compaction, after the summary is written, with the kept messages (the hoisted user message, if any, then the verbatim tail). Return a replacement list, for example the same tool results with large payloads condensed by a cheaper model. The compaction already rewrites the history, so this adds no extra cache invalidation, and the summary still reads the original messages. `result.turnMessages` keeps the originals, so an archive built from it is unchanged.
+
+The returned list must have the same length and the same role at every index, and each tool message must keep its `toolCallId`. A throw, an abort or any other shape leaves the kept messages as they were: the hook can never break a compaction.
+
 ## Failure and abort
 
 If the summary call fails, returns nothing, or is aborted, the history is left unchanged and the turn continues. After a failure, compaction is not retried for the rest of that turn.

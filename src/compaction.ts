@@ -74,6 +74,18 @@ export type CompactionConfig = {
   summaryMaxTokens?: number
   /** @deprecated Ignored. The boundary is token-based; see keepRecentTokens. */
   keepLastTurns?: number
+  // Optional async hook run once per compaction on the kept messages (the
+  // hoisted user message, if any, plus the verbatim tail), after the summary
+  // was written and before the history is rewritten. Return a replacement
+  // list, for example the same tool results with large payloads condensed.
+  // Compaction already rewrites the history, so this changes it without any
+  // extra cache invalidation. The summary still reads the original messages.
+  //
+  // The returned list must have the same length and, at every index, the same
+  // role as `kept`, and each tool message must keep its toolCallId (so tool
+  // calls stay paired with their results). Anything else, a throw, or an
+  // abort leaves `kept` as it was: the hook can never break a compaction.
+  transformKept?: (kept: Message[], context: { signal?: AbortSignal }) => Promise<Message[]>
 }
 
 export type CompactionResult = {
@@ -329,6 +341,8 @@ export async function performCompaction(
   const trimmed = summaryText.trim()
   if (!trimmed) throw new Error('compaction: summary model returned empty text')
 
+  const kept = await applyTransformKept(plan.kept, config.transformKept, options.signal)
+
   const summaryMessage: Message = {
     role: 'system',
     text: `Summary of earlier conversation:\n${trimmed}`,
@@ -336,17 +350,43 @@ export async function performCompaction(
       kind: 'compaction',
       messagesRemoved: plan.prefix.length,
       summaryUsage: { inputTokens, outputTokens },
-      keptMessages: plan.kept.length,
+      keptMessages: kept.length,
     } satisfies CompactionSummaryMeta,
   }
 
   return {
-    history: [summaryMessage, ...plan.kept],
+    history: [summaryMessage, ...kept],
     compacted: true,
     usage: { inputTokens, outputTokens },
     modelCalls,
     messagesRemoved: plan.prefix.length,
     summaryText: trimmed,
+  }
+}
+
+// Runs the transformKept hook and accepts its result only when it is a
+// structurally identical list (same length, same role at every index, tool
+// messages keep their toolCallId). A throw, an abort or a malformed result
+// keeps the original messages.
+async function applyTransformKept(
+  kept: Message[],
+  hook: CompactionConfig['transformKept'],
+  signal?: AbortSignal,
+): Promise<Message[]> {
+  if (!hook) return kept
+  try {
+    const out = await hook(kept, signal ? { signal } : {})
+    if (signal?.aborted) return kept
+    if (!Array.isArray(out) || out.length !== kept.length) return kept
+    for (let i = 0; i < kept.length; i++) {
+      const a = kept[i]
+      const b = out[i]
+      if (!b || a.role !== b.role) return kept
+      if (a.role === 'tool' && b.role === 'tool' && a.toolCallId !== b.toolCallId) return kept
+    }
+    return out
+  } catch {
+    return kept
   }
 }
 

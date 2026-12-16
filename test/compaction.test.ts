@@ -287,6 +287,71 @@ describe('performCompaction', () => {
   })
 })
 
+describe('performCompaction transformKept', () => {
+  const history = (): Message[] => {
+    const h: Message[] = [user('first question')]
+    for (let i = 0; i < 6; i++) h.push(asst('', [`c${i}`]), tool(`c${i}`, `result-${i}-` + 'q'.repeat(5000)))
+    h.push(asst('done so far', [], 5000))
+    return h
+  }
+  const base = { keepRecentTokens: 10, minKeepMessages: 4 }
+  const condense = async (kept: Message[]): Promise<Message[]> =>
+    kept.map((m) => (m.role === 'tool' ? { ...m, content: `short:${m.toolCallId}` } : m))
+
+  it('replaces the kept messages, leaves the summary input untouched, and updates keptMessages', async () => {
+    const p = new ScriptProvider([end('SUMMARY')])
+    const r = await performCompaction(p, history(), { ...base, transformKept: condense }, { defaultModel: 'm' })
+    const kept = r.history.slice(1)
+    expect(kept.filter((m) => m.role === 'tool').every((m) => (m as { content: string }).content.startsWith('short:'))).toBe(true)
+    // the summarizer saw the original (truncated) tool results, not the condensed ones
+    expect((p.calls[0].messages[0] as { text: string }).text).toContain('result-0-')
+    expect((r.history[0] as { meta: { keptMessages: number } }).meta.keptMessages).toBe(kept.length)
+    assertValidOrdering(r.history)
+  })
+
+  it('passes the kept list (hoisted user message plus tail) and the abort signal', async () => {
+    const seen: { kept: Message[]; signal?: AbortSignal }[] = []
+    const ctl = new AbortController()
+    const p = new ScriptProvider([end('SUMMARY')])
+    const r = await performCompaction(
+      p,
+      history(),
+      { ...base, transformKept: async (kept, c) => { seen.push({ kept, signal: c.signal }); return kept } },
+      { defaultModel: 'm', signal: ctl.signal },
+    )
+    expect(seen).toHaveLength(1)
+    expect(seen[0].signal).toBe(ctl.signal)
+    expect(seen[0].kept).toEqual(r.history.slice(1))
+    expect(seen[0].kept[0].role).toBe('user')
+  })
+
+  it.each([
+    ['throws', async () => { throw new Error('boom') }],
+    ['changes the length', async (k: Message[]) => k.slice(1)],
+    ['changes a role', async (k: Message[]) => k.map((m, i) => (i === 1 ? user('x') : m))],
+    ['changes a toolCallId', async (k: Message[]) => k.map((m) => (m.role === 'tool' ? { ...m, toolCallId: 'other' } : m))],
+    ['returns a non-array', async () => undefined as unknown as Message[]],
+  ])('keeps the original kept messages when the hook %s', async (_name, hook) => {
+    const p = new ScriptProvider([end('SUMMARY')])
+    const plain = await performCompaction(new ScriptProvider([end('SUMMARY')]), history(), base, { defaultModel: 'm' })
+    const r = await performCompaction(p, history(), { ...base, transformKept: hook }, { defaultModel: 'm' })
+    expect(r.compacted).toBe(true)
+    expect(r.history.slice(1)).toEqual(plain.history.slice(1))
+  })
+
+  it('keeps the original kept messages when the signal aborts during the hook', async () => {
+    const ctl = new AbortController()
+    const p = new ScriptProvider([end('SUMMARY')])
+    const r = await performCompaction(
+      p,
+      history(),
+      { ...base, transformKept: async (k) => { ctl.abort(); return k.map((m) => (m.role === 'tool' ? { ...m, content: 'x' } : m)) } },
+      { defaultModel: 'm', signal: ctl.signal },
+    )
+    expect(r.history.slice(1).some((m) => m.role === 'tool' && (m as { content: string }).content === 'x')).toBe(false)
+  })
+})
+
 /* ---------------------------- agent: mid-turn flow ---------------------------- */
 
 // A single-user-message turn with `calls` tool calls. Calls listed in
@@ -359,6 +424,27 @@ describe('mid-turn compaction', () => {
     // every request sent to the model is a valid conversation
     for (const c of provider.calls) if (c.tools.length > 0 || c.messages.length > 1) assertValidOrdering(c.messages)
     expect(provider.calls.some((c) => c.messages.some(isCompactionSummary))).toBe(true)
+  })
+
+  it('runs transformKept on a mid-turn compaction: live history is condensed, turnMessages keep the originals', async () => {
+    const provider = routed(longTurn({ calls: 8, spikeAt: [5] }))
+    const agent = new MarcoAgent({
+      provider,
+      tools: [bigTool()],
+      compaction: {
+        ...cfg,
+        transformKept: async (kept) => kept.map((m) => (m.role === 'tool' ? { ...m, content: 'CONDENSED' } : m)),
+      },
+    })
+    let result
+    for await (const e of agent.stream('go', [])) if (e.type === 'done') result = e.result
+    if (!result) throw new Error('expected done')
+    const liveTools = result.messages.filter((m) => m.role === 'tool') as { content: string }[]
+    expect(liveTools.some((m) => m.content === 'CONDENSED')).toBe(true)
+    const originals = result.turnMessages.filter((m) => m.role === 'tool') as { content: string }[]
+    expect(originals).toHaveLength(8)
+    expect(originals.some((m) => m.content === 'CONDENSED')).toBe(false)
+    for (const c of provider.calls) if (c.tools.length > 0 || c.messages.length > 1) assertValidOrdering(c.messages)
   })
 
   it('counts summary calls in turn usage and reports them separately', async () => {
