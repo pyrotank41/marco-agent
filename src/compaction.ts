@@ -75,11 +75,12 @@ export type CompactionConfig = {
   /** @deprecated Ignored. The boundary is token-based; see keepRecentTokens. */
   keepLastTurns?: number
   // Optional async hook run once per compaction on the kept messages (the
-  // hoisted user message, if any, plus the verbatim tail), after the summary
-  // was written and before the history is rewritten. Return a replacement
+  // hoisted user message, if any, plus the verbatim tail), alongside the summary
+  // call(s) and before the history is rewritten. Return a replacement
   // list, for example the same tool results with large payloads condensed.
   // Compaction already rewrites the history, so this changes it without any
   // extra cache invalidation. The summary still reads the original messages.
+  // If the summary fails the hook's result is discarded.
   //
   // The returned list must have the same length and, at every index, the same
   // role as `kept`, and each tool message must keep its toolCallId (so tool
@@ -323,6 +324,10 @@ export async function performCompaction(
   const units = plan.prefix.map(messageToText)
   const chunks = chunkUnits(units, prompt, config.summaryContextWindow ?? config.contextWindow, maxTokens)
 
+  // The hook only reads the kept messages, so it runs alongside the summary calls
+  // instead of after them. It never rejects (see applyTransformKept).
+  const keptPromise = applyTransformKept(plan.kept, config.transformKept, options.signal)
+
   let summaryText = ''
   let inputTokens = 0
   let outputTokens = 0
@@ -341,7 +346,7 @@ export async function performCompaction(
   const trimmed = summaryText.trim()
   if (!trimmed) throw new Error('compaction: summary model returned empty text')
 
-  const kept = await applyTransformKept(plan.kept, config.transformKept, options.signal)
+  const kept = await keptPromise
 
   const summaryMessage: Message = {
     role: 'system',

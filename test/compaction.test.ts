@@ -339,6 +339,31 @@ describe('performCompaction transformKept', () => {
     expect(r.history.slice(1)).toEqual(plain.history.slice(1))
   })
 
+  it('runs the hook alongside the summary call, and discards it when the summary fails', async () => {
+    const order: string[] = []
+    const slowProvider: ModelProvider = {
+      async *stream() {
+        order.push('summary start')
+        await new Promise((r) => setTimeout(r, 30))
+        order.push('summary end')
+        yield* end('SUMMARY')
+      },
+    }
+    await performCompaction(
+      slowProvider,
+      history(),
+      { ...base, transformKept: async (k) => { order.push('hook start'); await new Promise((r) => setTimeout(r, 10)); order.push('hook end'); return k } },
+      { defaultModel: 'm' },
+    )
+    expect(order.indexOf('hook start')).toBeLessThan(order.indexOf('summary end'))
+    expect(order.indexOf('hook end')).toBeLessThan(order.indexOf('summary end'))
+
+    const failing = new ScriptProvider([new Error('summary down')])
+    await expect(
+      performCompaction(failing, history(), { ...base, transformKept: async () => { throw new Error('hook also down') } }, { defaultModel: 'm' }),
+    ).rejects.toThrow('summary down')
+  })
+
   it('keeps the original kept messages when the signal aborts during the hook', async () => {
     const ctl = new AbortController()
     const p = new ScriptProvider([end('SUMMARY')])
