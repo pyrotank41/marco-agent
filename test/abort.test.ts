@@ -2,6 +2,7 @@
 // and the new 'aborted' stream event. The MCP signal forwarding is
 // covered separately in test/mcp.test.ts.
 
+import { getEventListeners } from 'node:events'
 import { describe, it, expect } from 'vitest'
 import { MockProvider } from 'marco-harness'
 import { MarcoAgent, AgentAbortedError, type StreamEvent } from '../src/agent.js'
@@ -39,6 +40,94 @@ function multiChunkTurn(parts: string[]) {
 }
 
 describe('MarcoAgent — abort', () => {
+  it('detaches shared signal listeners after ask and stream complete', async () => {
+    const { signal } = new AbortController()
+    const provider = new MockProvider([singleAssistantTurn('a'), singleAssistantTurn('b')])
+    const agent = new MarcoAgent({ provider, signal })
+    await agent.ask('first')
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+    const events = []
+    for await (const event of agent.stream('second')) events.push(event)
+    expect(events.at(-1)?.type).toBe('done')
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+  })
+
+  it('stops the provider when a consumer breaks without aborting the caller signal', async () => {
+    const { signal } = new AbortController()
+    let produced = 0
+    let runSignal: AbortSignal | undefined
+    const agent = new MarcoAgent({
+      provider: {
+        async *stream(_messages, _tools, _config, options) {
+          runSignal = options?.signal
+          for (let i = 0; i < 100 && !runSignal?.aborted; i++) {
+            produced++
+            yield { type: 'text_delta', text: 'chunk' }
+          }
+        },
+      },
+    })
+    for await (const event of agent.stream('hi', [], { signal })) {
+      expect(event.type).toBe('text')
+      break
+    }
+    expect(runSignal?.aborted).toBe(true)
+    expect(signal.aborted).toBe(false)
+    expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(produced).toBeLessThan(100)
+  })
+
+  it('never starts a tool when the consumer leaves on the last event of a tool request', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (error: unknown) => unhandled.push(error)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      let hooks = 0
+      let handlers = 0
+      const toolRequest = {
+        type: 'message_end' as const,
+        message: {
+          role: 'assistant' as const, text: '', toolCalls: [{ id: 'c1', name: 't', input: {} }],
+          stopReason: 'tool_use' as const, usage: { inputTokens: 1, outputTokens: 1 },
+        },
+      }
+      const agent = new MarcoAgent({
+        provider: {
+          async *stream() {
+            yield toolRequest
+            // Providers often finish their own I/O after the final message.
+            await new Promise((resolve) => setTimeout(resolve, 5))
+          },
+        },
+        maxIterations: 1,
+        hooks: { beforeToolCall: async () => { hooks++; throw new Error('permission lookup failed') } },
+        tools: [{ name: 't', description: '', inputJsonSchema: {}, validate: (x: unknown) => x, handler: async () => { handlers++; return 'x' } }],
+      })
+      for await (const event of agent.stream('hi')) if (event.type === 'usage') break
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect({ hooks, handlers, unhandled }).toEqual({ hooks: 0, handlers: 0, unhandled: [] })
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('keeps a finished reply and its usage when the abort lands on the last chunk', async () => {
+    const [, end] = singleAssistantTurn('full answer')
+    const agent = new MarcoAgent({
+      provider: {
+        async *stream() {
+          yield { type: 'text_delta' as const, text: 'full answer' }
+          agent.abort()
+          yield { ...end!, message: { ...(end as { message: object }).message, usage: { inputTokens: 10, outputTokens: 5 } } } as never
+        },
+      },
+    })
+    const result = await agent.ask('hi')
+    expect(result.text).toBe('full answer')
+    expect(result.usage).toMatchObject({ inputTokens: 10, outputTokens: 5 })
+  })
+
   it('agent.abort() throws AgentAbortedError from ask() with partial result', async () => {
     const provider = new MockProvider([multiChunkTurn(['part1...', 'part2...', 'part3...'])])
     const agent = new MarcoAgent({ provider, tools: [] })

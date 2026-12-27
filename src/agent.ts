@@ -160,7 +160,7 @@ export class MarcoAgent {
   }
 
   async ask(prompt: AgentPrompt, history: Message[] = [], options: RunOptions = {}): Promise<AskResult> {
-    const ctrl = this.makeRunController(options.signal)
+    const { ctrl, detach } = this.makeRunController(options.signal)
     this.currentRun = ctrl
 
     try {
@@ -175,22 +175,25 @@ export class MarcoAgent {
       this.assertWithinBudget(finalResult.usage)
       return finalResult
     } finally {
-      this.currentRun = null
+      detach()
+      if (this.currentRun === ctrl) this.currentRun = null
     }
   }
 
   async *stream(prompt: AgentPrompt, history: Message[] = [], options: RunOptions = {}): AsyncGenerator<StreamEvent, void, unknown> {
-    const ctrl = this.makeRunController(options.signal)
+    const { ctrl, detach } = this.makeRunController(options.signal)
     this.currentRun = ctrl
 
     try {
-      yield* this.streamInternal(prompt, history, ctrl.signal)
+      yield* this.streamInternal(prompt, history, ctrl)
     } finally {
-      this.currentRun = null
+      detach()
+      if (this.currentRun === ctrl) this.currentRun = null
     }
   }
 
-  private async *streamInternal(prompt: AgentPrompt, history: Message[], signal: AbortSignal): AsyncGenerator<StreamEvent, void, unknown> {
+  private async *streamInternal(prompt: AgentPrompt, history: Message[], ctrl: AbortController): AsyncGenerator<StreamEvent, void, unknown> {
+    const { signal } = ctrl
     const queue: StreamEvent[] = []
     let resolveWait: (() => void) | null = null
     let done = false
@@ -208,9 +211,16 @@ export class MarcoAgent {
     const runPromise = this.runTurn(prompt, history, signal, emit, true)
       .finally(() => { done = true; wake() })
 
-    while (!done || queue.length > 0) {
-      while (queue.length > 0) yield queue.shift()!
-      if (!done) await new Promise<void>((resolve) => { resolveWait = resolve })
+    // A consumer can close the generator before it reaches await runPromise.
+    // Observe rejections immediately while preserving them for active readers.
+    void runPromise.catch(() => {})
+    try {
+      while (!done || queue.length > 0) {
+        while (queue.length > 0) yield queue.shift()!
+        if (!done) await new Promise<void>((resolve) => { resolveWait = resolve })
+      }
+    } finally {
+      if (!done) ctrl.abort('stream consumer closed')
     }
 
     const { status, abortReason, ask: finalResult } = await runPromise
@@ -276,17 +286,26 @@ export class MarcoAgent {
     const innerProvider = this.provider
     const tee: ModelProvider = {
       async *stream(messages, tools, config, opts) {
+        let wantsTools = false
         for await (const ev of innerProvider.stream(messages, tools, config, opts)) {
+          // A finished reply is already paid for. Record it and its usage even
+          // when the abort lands on the last chunk.
+          if (ev.type !== 'message_end') signal.throwIfAborted()
           if (ev.type === 'text_delta') emit({ type: 'text', text: ev.text })
           else if (ev.type === 'reasoning_delta') emit({ type: 'reasoning', text: ev.text })
           else if (ev.type === 'tool_call_start') emit({ type: 'tool_call_start', id: ev.id, name: ev.name })
           else if (ev.type === 'tool_call_end') emit({ type: 'tool_call_end', id: ev.id })
           else if (ev.type === 'message_end') {
-            modelUsage = addUsage(modelUsage, fromHarnessUsage((ev.message as AssistantMessage).usage))
+            const message = ev.message as AssistantMessage
+            wantsTools = !!message.toolCalls?.length
+            modelUsage = addUsage(modelUsage, fromHarnessUsage(message.usage))
             noteUsage()
           }
           yield ev
         }
+        // No later chunk is left to notice an abort during message_end. Stop
+        // here so the harness never starts a tool for an aborted run.
+        if (wantsTools) signal.throwIfAborted()
       },
     }
 
@@ -399,17 +418,13 @@ export class MarcoAgent {
    * an internal controller, so agent.abort() can fire alongside the
    * external signal.
    */
-  private makeRunController(perCallSignal?: AbortSignal): AbortController {
+  private makeRunController(perCallSignal?: AbortSignal) {
     const ctrl = new AbortController()
     const external = perCallSignal ?? this.options.signal
-    if (external) {
-      if (external.aborted) {
-        ctrl.abort(external.reason)
-      } else {
-        external.addEventListener('abort', () => ctrl.abort(external.reason), { once: true })
-      }
-    }
-    return ctrl
+    const forward = () => ctrl.abort(external?.reason)
+    if (external?.aborted) forward()
+    else external?.addEventListener('abort', forward, { once: true })
+    return { ctrl, detach: () => external?.removeEventListener('abort', forward) }
   }
 
   private model(): string {
