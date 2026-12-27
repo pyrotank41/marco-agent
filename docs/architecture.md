@@ -184,8 +184,8 @@ Compaction takes `summaryModel` and `summaryPrompt` as **required** fields with 
 Breaking out of a [for-await loop](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/for-await...of#description)
 or calling `return()` closes the stream. As in the [Anthropic SDK iterator](https://github.com/anthropics/anthropic-sdk-typescript/blob/v0.55.1/src/core/streaming.ts#L81-L84),
 a `finally` block aborts an unfinished request. Here the harness produces events
-independently of the reader, so the agent signals the run controller and checks
-for cancellation before queuing each chunk. The caller's signal remains reusable.
+independently of the reader, so the agent signals the run controller and drops an
+abandoned stream at its next chunk. The caller's signal remains reusable.
 Both `ask()` and `stream()` remove their forwarding listener on exit, even if
 the external signal never fires.
 
@@ -193,6 +193,10 @@ Drain the stream if you need the final result. For a disconnected client, pass
 its abort signal so a pending read can be interrupted. Simply dropping a reference
 doesn't close the iterator. Providers and tools must honor the signal to stop
 in-flight work. The reader can exit without waiting for slow cleanup.
+
+An abort while someone is still reading is different. The provider decides when
+to stop. If the reply still finishes, its message and usage are kept in the
+partial result, because those tokens were spent. No tool starts after an abort.
 
 Local check on Node 22.22.2 against commit `bd83634` with a signal-aware mock
 provider and one event-loop turn between runs:
