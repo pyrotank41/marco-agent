@@ -126,16 +126,15 @@ export class MarcoAgent {
   }
 
   async ask(prompt: AgentPrompt, history: Message[] = [], options: RunOptions = {}): Promise<AskResult> {
-    const ctrl = this.makeRunController(options.signal)
+    const { ctrl, detach } = this.makeRunController(options.signal)
     this.currentRun = ctrl
-
-    const { text: promptText, content: promptContent } = normalizePrompt(prompt)
 
     let workingHistory = history
     let compacted = false
     let compactionUsage = emptyUsage()
 
     try {
+      const { text: promptText, content: promptContent } = normalizePrompt(prompt)
       if (shouldCompact(history, promptText, this.options.compaction)) {
         const c = await performCompaction(this.provider, history, this.options.compaction!, { signal: ctrl.signal })
         workingHistory = c.history
@@ -166,22 +165,25 @@ export class MarcoAgent {
       this.assertWithinBudget(usage)
       return finalResult
     } finally {
-      this.currentRun = null
+      detach()
+      if (this.currentRun === ctrl) this.currentRun = null
     }
   }
 
   async *stream(prompt: AgentPrompt, history: Message[] = [], options: RunOptions = {}): AsyncGenerator<StreamEvent, void, unknown> {
-    const ctrl = this.makeRunController(options.signal)
+    const { ctrl, detach } = this.makeRunController(options.signal)
     this.currentRun = ctrl
 
     try {
-      yield* this.streamInternal(prompt, history, ctrl.signal)
+      yield* this.streamInternal(prompt, history, ctrl)
     } finally {
-      this.currentRun = null
+      detach()
+      if (this.currentRun === ctrl) this.currentRun = null
     }
   }
 
-  private async *streamInternal(prompt: AgentPrompt, history: Message[], signal: AbortSignal): AsyncGenerator<StreamEvent, void, unknown> {
+  private async *streamInternal(prompt: AgentPrompt, history: Message[], ctrl: AbortController): AsyncGenerator<StreamEvent, void, unknown> {
+    const { signal } = ctrl
     const { text: promptText, content: promptContent } = normalizePrompt(prompt)
     let workingHistory = history
     let compacted = false
@@ -212,6 +214,7 @@ export class MarcoAgent {
     const tee: ModelProvider = {
       async *stream(messages, tools, config, opts) {
         for await (const event of innerProvider.stream(messages, tools, config, opts)) {
+          signal.throwIfAborted()
           queue.push(event)
           wake()
           yield event
@@ -231,26 +234,33 @@ export class MarcoAgent {
       )
       .finally(() => { done = true; wake() })
 
-    while (!done || queue.length > 0) {
-      while (queue.length > 0) {
-        const ev = queue.shift()!
-        if (ev.type === 'text_delta') yield { type: 'text', text: ev.text }
-        else if (ev.type === 'reasoning_delta') yield { type: 'reasoning', text: ev.text }
-        else if (ev.type === 'tool_call_start') yield { type: 'tool_call_start', id: ev.id, name: ev.name }
-        else if (ev.type === 'tool_call_end') yield { type: 'tool_call_end', id: ev.id }
-        else if (ev.type === 'message_end') {
-          const callUsage = fromHarnessUsage((ev.message as AssistantMessage).usage)
-          runningUsage = addUsage(runningUsage, callUsage)
-          const costUsage = withCost(runningUsage, this.model(), this.options.pricing)
-          yield { type: 'usage', usage: costUsage }
-          const trip = this.checkBudget(costUsage)
-          if (trip) {
-            budgetTrip = { reason: trip, usage: costUsage }
-            yield { type: 'budget_exceeded', reason: trip, usage: costUsage }
+    // A consumer can close the generator before it reaches await runPromise.
+    // Observe rejections immediately while preserving them for active readers.
+    void runPromise.catch(() => {})
+    try {
+      while (!done || queue.length > 0) {
+        while (queue.length > 0) {
+          const ev = queue.shift()!
+          if (ev.type === 'text_delta') yield { type: 'text', text: ev.text }
+          else if (ev.type === 'reasoning_delta') yield { type: 'reasoning', text: ev.text }
+          else if (ev.type === 'tool_call_start') yield { type: 'tool_call_start', id: ev.id, name: ev.name }
+          else if (ev.type === 'tool_call_end') yield { type: 'tool_call_end', id: ev.id }
+          else if (ev.type === 'message_end') {
+            const callUsage = fromHarnessUsage((ev.message as AssistantMessage).usage)
+            runningUsage = addUsage(runningUsage, callUsage)
+            const costUsage = withCost(runningUsage, this.model(), this.options.pricing)
+            yield { type: 'usage', usage: costUsage }
+            const trip = this.checkBudget(costUsage)
+            if (trip) {
+              budgetTrip = { reason: trip, usage: costUsage }
+              yield { type: 'budget_exceeded', reason: trip, usage: costUsage }
+            }
           }
         }
+        if (!done) await new Promise<void>((resolve) => { resolveWait = resolve })
       }
-      if (!done) await new Promise<void>((resolve) => { resolveWait = resolve })
+    } finally {
+      if (!done) ctrl.abort('stream consumer closed')
     }
 
     const result = await runPromise
@@ -272,17 +282,13 @@ export class MarcoAgent {
    * an internal controller, so agent.abort() can fire alongside the
    * external signal.
    */
-  private makeRunController(perCallSignal?: AbortSignal): AbortController {
+  private makeRunController(perCallSignal?: AbortSignal) {
     const ctrl = new AbortController()
     const external = perCallSignal ?? this.options.signal
-    if (external) {
-      if (external.aborted) {
-        ctrl.abort(external.reason)
-      } else {
-        external.addEventListener('abort', () => ctrl.abort(external.reason), { once: true })
-      }
-    }
-    return ctrl
+    const forward = () => ctrl.abort(external?.reason)
+    if (external?.aborted) forward()
+    else external?.addEventListener('abort', forward, { once: true })
+    return { ctrl, detach: () => external?.removeEventListener('abort', forward) }
   }
 
   private model(): string {

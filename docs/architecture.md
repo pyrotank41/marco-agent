@@ -178,3 +178,27 @@ We deliberately did NOT ship a `MemoryStore` interface or a `HistoryStore` inter
 
 ### Compaction defaults are intentionally minimal
 Compaction takes `summaryModel` and `summaryPrompt` as **required** fields with no defaults. Defaulting `summaryModel` would silently break apps using non-Anthropic providers (the default model wouldn't resolve against an OpenRouter or DeepSeek API key). Defaulting `summaryPrompt` would produce useless summaries — what to preserve depends on the agent's domain. Only `triggerAtInputTokens` (default 150_000) and `keepLastTurns` (default 4) have defaults, because both are domain-agnostic and broadly safe.
+
+### Closing streams and releasing cancellation listeners
+
+Breaking out of a [for-await loop](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/for-await...of#description)
+or calling `return()` closes the stream. As in the [Anthropic SDK iterator](https://github.com/anthropics/anthropic-sdk-typescript/blob/v0.55.1/src/core/streaming.ts#L81-L84),
+a `finally` block aborts an unfinished request. Here the harness produces events
+independently of the reader, so the agent signals the run controller and checks
+for cancellation before queuing each chunk. The caller's signal remains reusable.
+Both `ask()` and `stream()` remove their forwarding listener on exit, even if
+the external signal never fires.
+
+Drain the stream if you need the final result. For a disconnected client, pass
+its abort signal so a pending read can be interrupted. Simply dropping a reference
+doesn't close the iterator. Providers and tools must honor the signal to stop
+in-flight work. The reader can exit without waiting for slow cleanup.
+
+Local check on Node 22.22.2 against commit `3a27380` with a signal-aware mock
+provider and one event-loop turn between runs:
+
+- 2,000 sequential `ask()` calls sharing a signal left 2,000 abort listeners
+  before the change and zero afterward, measured with `getEventListeners`.
+- 50 streams offering 4,096 text chunks each, closed after the first event,
+  produced 204,800 chunks before the change and 100 afterward. The producer
+  can get ahead of the reader. These counts measure local work, not billed tokens.
