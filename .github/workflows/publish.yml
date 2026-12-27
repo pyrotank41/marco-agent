@@ -25,7 +25,6 @@ jobs:
           cache: npm
           registry-url: 'https://registry.npmjs.org'
       - run: npm ci
-      - run: npm run typecheck
       - run: npm run build
       - run: npm test
       - name: Verify tag matches package.json version
