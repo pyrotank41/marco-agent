@@ -286,18 +286,26 @@ export class MarcoAgent {
     const innerProvider = this.provider
     const tee: ModelProvider = {
       async *stream(messages, tools, config, opts) {
+        let wantsTools = false
         for await (const ev of innerProvider.stream(messages, tools, config, opts)) {
-          signal.throwIfAborted()
+          // A finished reply is already paid for. Record it and its usage even
+          // when the abort lands on the last chunk.
+          if (ev.type !== 'message_end') signal.throwIfAborted()
           if (ev.type === 'text_delta') emit({ type: 'text', text: ev.text })
           else if (ev.type === 'reasoning_delta') emit({ type: 'reasoning', text: ev.text })
           else if (ev.type === 'tool_call_start') emit({ type: 'tool_call_start', id: ev.id, name: ev.name })
           else if (ev.type === 'tool_call_end') emit({ type: 'tool_call_end', id: ev.id })
           else if (ev.type === 'message_end') {
-            modelUsage = addUsage(modelUsage, fromHarnessUsage((ev.message as AssistantMessage).usage))
+            const message = ev.message as AssistantMessage
+            wantsTools = !!message.toolCalls?.length
+            modelUsage = addUsage(modelUsage, fromHarnessUsage(message.usage))
             noteUsage()
           }
           yield ev
         }
+        // No later chunk is left to notice an abort during message_end. Stop
+        // here so the harness never starts a tool for an aborted run.
+        if (wantsTools) signal.throwIfAborted()
       },
     }
 

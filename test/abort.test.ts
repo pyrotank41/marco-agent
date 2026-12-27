@@ -78,6 +78,56 @@ describe('MarcoAgent — abort', () => {
     expect(produced).toBeLessThan(100)
   })
 
+  it('never starts a tool when the consumer leaves on the last event of a tool request', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (error: unknown) => unhandled.push(error)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      let hooks = 0
+      let handlers = 0
+      const toolRequest = {
+        type: 'message_end' as const,
+        message: {
+          role: 'assistant' as const, text: '', toolCalls: [{ id: 'c1', name: 't', input: {} }],
+          stopReason: 'tool_use' as const, usage: { inputTokens: 1, outputTokens: 1 },
+        },
+      }
+      const agent = new MarcoAgent({
+        provider: {
+          async *stream() {
+            yield toolRequest
+            // Providers often finish their own I/O after the final message.
+            await new Promise((resolve) => setTimeout(resolve, 5))
+          },
+        },
+        maxIterations: 1,
+        hooks: { beforeToolCall: async () => { hooks++; throw new Error('permission lookup failed') } },
+        tools: [{ name: 't', description: '', inputJsonSchema: {}, validate: (x: unknown) => x, handler: async () => { handlers++; return 'x' } }],
+      })
+      for await (const event of agent.stream('hi')) if (event.type === 'usage') break
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect({ hooks, handlers, unhandled }).toEqual({ hooks: 0, handlers: 0, unhandled: [] })
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('keeps a finished reply and its usage when the abort lands on the last chunk', async () => {
+    const [, end] = singleAssistantTurn('full answer')
+    const agent = new MarcoAgent({
+      provider: {
+        async *stream() {
+          yield { type: 'text_delta' as const, text: 'full answer' }
+          agent.abort()
+          yield { ...end!, message: { ...(end as { message: object }).message, usage: { inputTokens: 10, outputTokens: 5 } } } as never
+        },
+      },
+    })
+    const result = await agent.ask('hi')
+    expect(result.text).toBe('full answer')
+    expect(result.usage).toMatchObject({ inputTokens: 10, outputTokens: 5 })
+  })
+
   it('agent.abort() throws AgentAbortedError from ask() with partial result', async () => {
     const provider = new MockProvider([multiChunkTurn(['part1...', 'part2...', 'part3...'])])
     const agent = new MarcoAgent({ provider, tools: [] })
