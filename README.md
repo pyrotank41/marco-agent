@@ -214,3 +214,11 @@ A complete streaming chat panel example lives in [`examples/nextjs/`](examples/n
 ## License
 
 MIT
+
+### Type checking in workflows
+
+The workflow build runs `tsc` on the same project as `npm run typecheck`.
+[noEmit](https://www.typescriptlang.org/tsconfig/noEmit.html) only disables
+output here. A type error fails the build step, so each job checks once
+before running tests. Keep the separate local command for checks without
+artifacts. Revisit this if the build ever switches to transpilation only.
