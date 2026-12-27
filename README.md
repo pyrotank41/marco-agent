@@ -179,20 +179,19 @@ Full API: [`docs/usage-tracking.md`](docs/usage-tracking.md).
 
 ## Compaction (opt-in)
 
-When conversations get long, summarize older history into a synthetic system message and keep the last N turns verbatim:
+When the context grows toward the model's window, older history is summarized into a synthetic system message and a recent tail is kept verbatim. The check runs before **every** model call, so a long single-turn tool run is compacted mid-turn:
 
 ```typescript
 const agent = new MarcoAgent({
+  model: 'claude-sonnet-4-6',
   compaction: {
-    summaryModel: 'claude-haiku-4-5',  // REQUIRED — pick a cheap model
-    summaryPrompt: 'Summarize the conversation, preserving facts learned and unresolved threads.',  // REQUIRED
-    triggerAtInputTokens: 150_000,  // optional, default 150_000
-    keepLastTurns: 4,                // optional, default 4
+    contextWindow: 200_000,   // optional; trigger = min(200_000, 80% of window)
+    // summaryModel defaults to the agent's model; summaryPrompt to DEFAULT_SUMMARY_PROMPT
   },
 })
 ```
 
-Without `compaction` config, no compaction happens. `summaryModel` and `summaryPrompt` are required — the library can't know what models your API key supports or what shape of summary your domain needs.
+`result.messages` is the compacted live history, `result.turnMessages` is every message appended this turn (including ones a mid-turn compaction folded away), and `result.compactions` lists each compaction. Without `compaction` config, nothing is compacted.
 
 Full API: [`docs/compaction.md`](docs/compaction.md).
 

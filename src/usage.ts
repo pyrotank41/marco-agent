@@ -1,9 +1,12 @@
 import type { Message, Usage as HarnessUsage } from 'marco-harness'
 
 export type Usage = {
+  /** Total prompt tokens, INCLUDING the cached subsets below. */
   inputTokens: number
   outputTokens: number
+  /** Subset of `inputTokens` served from the provider's prompt cache. */
   cacheReadTokens: number
+  /** Subset of `inputTokens` written to the provider's prompt cache. */
   cacheCreationTokens: number
   modelCalls: number
 }
@@ -32,13 +35,19 @@ export function addUsage(a: Usage, b: Usage): Usage {
   }
 }
 
+// marco-harness providers report cache hits as optional subsets of inputTokens.
+// Read them structurally so this also compiles against a harness whose Usage
+// predates the fields (they are then simply absent -> 0).
+type CacheAwareUsage = HarnessUsage & { cacheReadTokens?: number; cacheCreationTokens?: number }
+
 export function fromHarnessUsage(u: HarnessUsage | undefined): Usage {
   if (!u) return emptyUsage()
+  const { cacheReadTokens, cacheCreationTokens } = u as CacheAwareUsage
   return {
     inputTokens: u.inputTokens,
     outputTokens: u.outputTokens,
-    cacheReadTokens: 0,
-    cacheCreationTokens: 0,
+    cacheReadTokens: cacheReadTokens ?? 0,
+    cacheCreationTokens: cacheCreationTokens ?? 0,
     modelCalls: 1,
   }
 }
@@ -60,8 +69,9 @@ export function turnUsage(messages: Message[], historyLength: number): Usage {
 // Default pricing for current Anthropic models. Snapshot as of 2026-04-28 — pass
 // your own PricingFunction for accuracy or to model negotiated rates.
 //
-// Rates are in dollars per 1M tokens. Cache rates only apply when the upstream
-// SDK starts emitting cache breakdowns; until then those token counts are zero.
+// Rates are in dollars per 1M tokens. `inputTokens` includes the cached subsets,
+// so the uncached remainder is billed at the input rate and the cached parts at
+// their own rates (zero when the provider reported no cache data).
 const ANTHROPIC_RATES_USD_PER_MTOK: Record<string, { input: number; output: number; cacheRead: number; cacheCreate: number }> = {
   'claude-opus-4-7':   { input: 15.00, output: 75.00, cacheRead: 1.50, cacheCreate: 18.75 },
   'claude-sonnet-4-6': { input:  3.00, output: 15.00, cacheRead: 0.30, cacheCreate:  3.75 },
@@ -71,8 +81,9 @@ const ANTHROPIC_RATES_USD_PER_MTOK: Record<string, { input: number; output: numb
 export const defaultAnthropicPricing: PricingFunction = (model, usage) => {
   const rates = ANTHROPIC_RATES_USD_PER_MTOK[stripModelSuffix(model)]
   if (!rates) return 0
+  const uncached = Math.max(0, usage.inputTokens - usage.cacheReadTokens - usage.cacheCreationTokens)
   return (
-    usage.inputTokens         * rates.input +
+    uncached                  * rates.input +
     usage.outputTokens        * rates.output +
     usage.cacheReadTokens     * rates.cacheRead +
     usage.cacheCreationTokens * rates.cacheCreate

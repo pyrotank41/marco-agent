@@ -102,4 +102,32 @@ describe('usage tracking', () => {
     const result = withCost(usage, 'whatever', () => 42)
     expect(result.costUsd).toBe(42)
   })
+
+  it('carries the provider\'s cached-token subsets through to the turn usage and prices them', async () => {
+    // 22.1k-token prompt: 21.5k read from cache, 0.5k written, 0.1k uncached.
+    const usage = { inputTokens: 22_100, outputTokens: 100, cacheReadTokens: 21_500, cacheCreationTokens: 500 } as never
+    const provider = new MockProvider([turn('hi', usage)])
+    const agent = new MarcoAgent({ provider, tools: [], model: 'claude-sonnet-4-6' })
+    const result = await agent.ask('say hi')
+
+    expect(result.usage.inputTokens).toBe(22_100)
+    expect(result.usage.cacheReadTokens).toBe(21_500)
+    expect(result.usage.cacheCreationTokens).toBe(500)
+    // 100 uncached*3 + 21500 read*0.3 + 500 write*3.75 + 100 out*15, per 1M
+    expect(result.usage.costUsd).toBeCloseTo((100 * 3 + 21_500 * 0.3 + 500 * 3.75 + 100 * 15) / 1_000_000, 8)
+  })
+
+  it('providers that report no cache data keep the old behaviour (zeros, full input price)', async () => {
+    const agent = new MarcoAgent({ provider: new MockProvider([turn('c')]), tools: [], model: 'claude-sonnet-4-6' })
+    const r = await agent.ask('x')
+    expect(r.usage.cacheReadTokens).toBe(0)
+    expect(r.usage.cacheCreationTokens).toBe(0)
+    expect(r.usage.costUsd).toBeCloseTo((100 * 3 + 50 * 15) / 1_000_000, 8)
+  })
+
+  it('defaultAnthropicPricing bills the uncached remainder at the input rate (inputTokens is inclusive)', () => {
+    const usage = { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 900_000, cacheCreationTokens: 50_000, modelCalls: 1 }
+    // 50k uncached*3 + 900k*0.3 + 50k*3.75 = 0.15 + 0.27 + 0.1875
+    expect(defaultAnthropicPricing('claude-sonnet-4-6', usage)).toBeCloseTo(0.6075, 4)
+  })
 })

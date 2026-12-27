@@ -194,7 +194,7 @@ its abort signal so a pending read can be interrupted. Simply dropping a referen
 doesn't close the iterator. Providers and tools must honor the signal to stop
 in-flight work. The reader can exit without waiting for slow cleanup.
 
-Local check on Node 22.22.2 against commit `3a27380` with a signal-aware mock
+Local check on Node 22.22.2 against commit `bd83634` with a signal-aware mock
 provider and one event-loop turn between runs:
 
 - 2,000 sequential `ask()` calls sharing a signal left 2,000 abort listeners
