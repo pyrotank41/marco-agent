@@ -128,6 +128,64 @@ describe('MarcoAgent — abort', () => {
     expect(result.usage).toMatchObject({ inputTokens: 10, outputTokens: 5 })
   })
 
+  it.each(['ask', 'stream'] as const)('%s: a stop before a tool request arrives keeps its usage and never starts the tool', async (mode) => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (error: unknown) => unhandled.push(error)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const started: string[] = []
+      const agent = new MarcoAgent({
+        provider: {
+          // The whole reply was already received, so stopping cannot un-spend it.
+          async *stream() {
+            agent.abort('user stop')
+            yield { type: 'tool_call_start' as const, id: 'c1', name: 't' }
+            yield { type: 'tool_call_end' as const, id: 'c1' }
+            yield {
+              type: 'message_end' as const,
+              message: {
+                role: 'assistant' as const, text: '', toolCalls: [{ id: 'c1', name: 't', input: {} }],
+                stopReason: 'tool_use' as const, usage: { inputTokens: 8, outputTokens: 4 },
+              },
+            }
+          },
+        },
+        hooks: { beforeToolCall: async () => { started.push('hook'); throw new Error('permission lookup failed') } },
+        tools: [{ name: 't', description: '', inputJsonSchema: {}, validate: (x: unknown) => x, handler: async () => { started.push('tool'); return 'x' } }],
+      })
+      let result
+      if (mode === 'ask') {
+        result = await agent.ask('hi').then(() => undefined, (error: AgentAbortedError) => error.partial)
+      } else {
+        for await (const event of agent.stream('hi')) if (event.type === 'aborted') result = event.result
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(result?.usage).toMatchObject({ inputTokens: 8, outputTokens: 4, modelCalls: 1 })
+      expect(result?.messages.at(-1)).toMatchObject({ role: 'assistant', toolCalls: [{ id: 'c1' }] })
+      expect({ started, unhandled }).toEqual({ started: [], unhandled: [] })
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it('does not start a tool when the stop lands while its permission hook is running', async () => {
+    let handlers = 0
+    const agent = new MarcoAgent({
+      provider: new MockProvider([[{
+        type: 'message_end' as const,
+        message: {
+          role: 'assistant' as const, text: '', toolCalls: [{ id: 'c1', name: 't', input: {} }],
+          stopReason: 'tool_use' as const, usage: { inputTokens: 1, outputTokens: 1 },
+        },
+      }]]),
+      hooks: { beforeToolCall: async () => { agent.abort('user stop'); return { decision: 'execute' as const } } },
+      tools: [{ name: 't', description: '', inputJsonSchema: {}, validate: (x: unknown) => x, handler: async () => { handlers++; return 'x' } }],
+    })
+    await expect(agent.ask('hi')).rejects.toBeInstanceOf(AgentAbortedError)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(handlers).toBe(0)
+  })
+
   it('agent.abort() throws AgentAbortedError from ask() with partial result', async () => {
     const provider = new MockProvider([multiChunkTurn(['part1...', 'part2...', 'part3...'])])
     const agent = new MarcoAgent({ provider, tools: [] })

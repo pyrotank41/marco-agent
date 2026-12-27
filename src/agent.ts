@@ -1,4 +1,4 @@
-import { Harness, AnthropicProvider, type Tool, type Hooks, type ModelProvider, type ModelConfig, type Message, type AssistantMessage, type UserMessageContentPart } from 'marco-harness'
+import { Harness, AnthropicProvider, type Tool, type Hooks, type BeforeToolCallOutput, type ModelProvider, type ModelConfig, type Message, type AssistantMessage, type UserMessageContentPart } from 'marco-harness'
 import { currentTimeTool } from './tools/current-time.js'
 import { type Usage, type CostUsage, type PricingFunction, emptyUsage, addUsage, fromHarnessUsage, turnUsage, withCost } from './usage.js'
 import { type CompactionConfig, performCompaction, planCompaction, estimateNextCallTokens, effectiveTrigger } from './compaction.js'
@@ -197,6 +197,7 @@ export class MarcoAgent {
     const queue: StreamEvent[] = []
     let resolveWait: (() => void) | null = null
     let done = false
+    let abandoned = false
 
     const wake = (): void => {
       const r = resolveWait
@@ -208,7 +209,7 @@ export class MarcoAgent {
       wake()
     }
 
-    const runPromise = this.runTurn(prompt, history, signal, emit, true)
+    const runPromise = this.runTurn(prompt, history, signal, emit, true, () => abandoned)
       .finally(() => { done = true; wake() })
 
     // A consumer can close the generator before it reaches await runPromise.
@@ -220,7 +221,10 @@ export class MarcoAgent {
         if (!done) await new Promise<void>((resolve) => { resolveWait = resolve })
       }
     } finally {
-      if (!done) ctrl.abort('stream consumer closed')
+      if (!done) {
+        abandoned = true
+        ctrl.abort('stream consumer closed')
+      }
     }
 
     const { status, abortReason, ask: finalResult } = await runPromise
@@ -235,7 +239,7 @@ export class MarcoAgent {
    * One turn: compaction check before every model call, usage tracking, and
    * result assembly. `emit` receives stream events as they happen (a no-op for
    * ask()). `enforceBudget` makes a tripped budget abort before the next model
-   * call (stream mode).
+   * call (stream mode). `isAbandoned` reports that the stream's reader has left.
    */
   private async runTurn(
     prompt: AgentPrompt,
@@ -243,6 +247,7 @@ export class MarcoAgent {
     signal: AbortSignal,
     emit: (ev: StreamEvent) => void,
     enforceBudget: boolean,
+    isAbandoned: () => boolean = () => false,
   ): Promise<{ status: 'completed' | 'aborted' | 'errored'; abortReason?: string; ask: AskResult }> {
     const { text: promptText, content: promptContent } = normalizePrompt(prompt)
     const compaction = this.options.compaction
@@ -286,26 +291,22 @@ export class MarcoAgent {
     const innerProvider = this.provider
     const tee: ModelProvider = {
       async *stream(messages, tools, config, opts) {
-        let wantsTools = false
         for await (const ev of innerProvider.stream(messages, tools, config, opts)) {
-          // A finished reply is already paid for. Record it and its usage even
-          // when the abort lands on the last chunk.
-          if (ev.type !== 'message_end') signal.throwIfAborted()
+          // Nobody is reading an abandoned stream, so drop it at the next chunk.
+          // An ordinary abort is left to the provider: a reply that still
+          // finishes is already paid for, so keep it and its usage.
+          if (isAbandoned()) signal.throwIfAborted()
           if (ev.type === 'text_delta') emit({ type: 'text', text: ev.text })
           else if (ev.type === 'reasoning_delta') emit({ type: 'reasoning', text: ev.text })
           else if (ev.type === 'tool_call_start') emit({ type: 'tool_call_start', id: ev.id, name: ev.name })
           else if (ev.type === 'tool_call_end') emit({ type: 'tool_call_end', id: ev.id })
           else if (ev.type === 'message_end') {
             const message = ev.message as AssistantMessage
-            wantsTools = !!message.toolCalls?.length
             modelUsage = addUsage(modelUsage, fromHarnessUsage(message.usage))
             noteUsage()
           }
           yield ev
         }
-        // No later chunk is left to notice an abort during message_end. Stop
-        // here so the harness never starts a tool for an aborted run.
-        if (wantsTools) signal.throwIfAborted()
       },
     }
 
@@ -372,6 +373,20 @@ export class MarcoAgent {
           return out
         }
         return { messages }
+      },
+      // Never start a tool for an aborted run. This must resolve, not reject:
+      // the harness stops watching the call once the signal has fired, so a
+      // rejection would go unhandled and crash the process.
+      beforeToolCall: async (input) => {
+        const denied: BeforeToolCallOutput = { decision: 'deny', reason: 'run aborted' }
+        if (signal.aborted) return denied
+        try {
+          const out = await userHooks.beforeToolCall?.(input)
+          return signal.aborted ? denied : out ?? { decision: 'execute' }
+        } catch (err) {
+          if (signal.aborted) return denied
+          throw err
+        }
       },
     }
 
