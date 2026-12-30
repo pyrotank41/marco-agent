@@ -87,6 +87,19 @@ export type CompactionConfig = {
   // calls stay paired with their results). Anything else, a throw, or an
   // abort leaves `kept` as it was: the hook can never break a compaction.
   transformKept?: (kept: Message[], context: { signal?: AbortSignal }) => Promise<Message[]>
+  // Keep the current run whole. When set, compaction summarizes only messages
+  // from before the run: its prompt, replies, reasoning, tool calls and tool
+  // results stay as they are, and transformKept never sees them. With nothing
+  // earlier left to summarize, no compaction happens, even past the trigger.
+  protectCurrentRun?: boolean
+  // Trigger, in input tokens, while a run is already under way: every model
+  // call after its first, and every call of a resumed run. Set it near the
+  // window so that a run is only interrupted when the context is really used
+  // up. Defaults to the normal trigger, and never lowers it.
+  midRunTriggerAtInputTokens?: number
+  // For a resumed run: how many messages at the end of the history passed to
+  // ask()/stream() already belong to it. Default 0 (a new run).
+  currentRunMessages?: number
 }
 
 export type CompactionResult = {
@@ -141,6 +154,11 @@ export function effectiveTrigger(config: CompactionConfig | undefined): number {
   return Math.min(MAX_TRIGGER_TOKENS, Math.floor(fraction * window))
 }
 
+/** The trigger for a call made while a run is under way. */
+export function midRunTrigger(config: CompactionConfig | undefined): number {
+  return Math.max(effectiveTrigger(config), config?.midRunTriggerAtInputTokens ?? 0)
+}
+
 function messageChars(m: Message): number {
   switch (m.role) {
     case 'system':
@@ -179,7 +197,8 @@ export function estimateTokens(messages: Message[]): number {
  *
  * Uses the last assistant message's real `usage.inputTokens` (plus its own
  * output tokens, which are part of the next prompt) and a chars/4 estimate of
- * everything after it, then adds a 10% margin. Assistant usage recorded
+ * everything after it. Only the estimated part gets a 10% margin: the provider
+ * counted the rest. Assistant usage recorded
  * before a compaction (the messages kept by it) is stale and skipped. With no
  * usable assistant message it is a pure chars/4 estimate of everything.
  *
@@ -200,7 +219,7 @@ export function estimateNextCallTokens(messages: Message[], overheadChars = 0): 
     const m = messages[i]
     if (m.role === 'assistant' && m.usage && m.usage.inputTokens > 0) {
       const measured = m.usage.inputTokens + (m.usage.outputTokens ?? 0)
-      return Math.ceil((measured + estimateTokens(messages.slice(i + 1))) * ESTIMATE_MARGIN)
+      return measured + Math.ceil(estimateTokens(messages.slice(i + 1)) * ESTIMATE_MARGIN)
     }
   }
   return Math.ceil((estimateTokens(messages) + Math.ceil(overheadChars / 4)) * ESTIMATE_MARGIN)
@@ -270,8 +289,13 @@ export function findTailStart(
 export function planCompaction(
   messages: Message[],
   config: Pick<CompactionConfig, 'keepRecentTokens' | 'minKeepMessages'> = {},
+  // Messages at the end that must stay in the tail (see protectCurrentRun).
+  protectedCount = 0,
 ): CompactionPlan | null {
-  const b = findTailStart(messages, config)
+  const b = findTailStart(messages, {
+    ...config,
+    minKeepMessages: Math.max(config.minKeepMessages ?? DEFAULT_MIN_KEEP_MESSAGES, protectedCount),
+  })
   if (b <= 0) return null
 
   let prefix = messages.slice(0, b)
@@ -303,7 +327,7 @@ export async function performCompaction(
   provider: ModelProvider,
   history: Message[],
   config: CompactionConfig,
-  options: { signal?: AbortSignal; defaultModel?: string } = {},
+  options: { signal?: AbortSignal; defaultModel?: string; protectedCount?: number } = {},
 ): Promise<CompactionResult> {
   const none: CompactionResult = {
     history,
@@ -313,7 +337,8 @@ export async function performCompaction(
     messagesRemoved: 0,
     summaryText: '',
   }
-  const plan = planCompaction(history, config)
+  const protectedCount = Math.min(options.protectedCount ?? 0, history.length)
+  const plan = planCompaction(history, config, protectedCount)
   if (!plan) return none
 
   const model = config.summaryModel ?? options.defaultModel
@@ -326,7 +351,10 @@ export async function performCompaction(
 
   // The hook only reads the kept messages, so it runs alongside the summary calls
   // instead of after them. It never rejects (see applyTransformKept).
-  const keptPromise = applyTransformKept(plan.kept, config.transformKept, options.signal)
+  // It is not given protected messages, so it cannot shorten them.
+  const open = plan.kept.length - protectedCount
+  const keptPromise = applyTransformKept(plan.kept.slice(0, open), config.transformKept, options.signal)
+    .then((changed) => [...changed, ...plan.kept.slice(open)])
 
   let summaryText = ''
   let inputTokens = 0
@@ -378,7 +406,7 @@ async function applyTransformKept(
   hook: CompactionConfig['transformKept'],
   signal?: AbortSignal,
 ): Promise<Message[]> {
-  if (!hook) return kept
+  if (!hook || kept.length === 0) return kept
   try {
     const out = await hook(kept, signal ? { signal } : {})
     if (signal?.aborted) return kept

@@ -1,7 +1,7 @@
 import { Harness, AnthropicProvider, type Tool, type Hooks, type BeforeToolCallOutput, type ModelProvider, type ModelConfig, type Message, type AssistantMessage, type UserMessageContentPart } from 'marco-harness'
 import { currentTimeTool } from './tools/current-time.js'
 import { type Usage, type CostUsage, type PricingFunction, emptyUsage, addUsage, fromHarnessUsage, turnUsage, withCost } from './usage.js'
-import { type CompactionConfig, performCompaction, planCompaction, estimateNextCallTokens, effectiveTrigger } from './compaction.js'
+import { type CompactionConfig, performCompaction, planCompaction, estimateNextCallTokens, effectiveTrigger, midRunTrigger } from './compaction.js'
 
 export type BudgetConfig = {
   maxInputTokensPerTurn?: number
@@ -266,6 +266,10 @@ export class MarcoAgent {
     let modelUsage = emptyUsage()
     let budgetTrip: { reason: string; usage: TurnUsage } | null = null
 
+    // Where this run starts in the live list, when it must be kept whole.
+    const resumedMessages = Math.min(Math.max(compaction?.currentRunMessages ?? 0, 0), history.length)
+    let runStart = history.length - resumedMessages
+
     const overheadChars = this.estimateOverheadChars()
 
     const snapshot = (): TurnUsage => {
@@ -324,16 +328,19 @@ export class MarcoAgent {
         // Budget guard: a trip from earlier calls rejects the next one.
         if (budgetBlocks()) return { messages, abort: true }
 
-        // Compaction check before EVERY model call.
+        // Compaction check before EVERY model call. A run under way waits for
+        // the higher mid-run trigger, when one is set.
+        const underWay = input.iteration > 0 || resumedMessages > 0
+        const protectedCount = compaction?.protectCurrentRun ? messages.length - runStart : 0
         if (
           compaction &&
           !compactionDisabled &&
-          estimateNextCallTokens(messages, overheadChars) > effectiveTrigger(compaction) &&
-          planCompaction(messages, compaction)
+          estimateNextCallTokens(messages, overheadChars) > (underWay ? midRunTrigger : effectiveTrigger)(compaction) &&
+          planCompaction(messages, compaction, protectedCount)
         ) {
           emit({ type: 'compaction_start' })
           try {
-            const c = await performCompaction(innerProvider, messages, compaction, { signal, defaultModel: agentModel })
+            const c = await performCompaction(innerProvider, messages, compaction, { signal, defaultModel: agentModel, protectedCount })
             if (signal.aborted) throw new Error('aborted')
             if (c.compacted) {
               compactions.push({
@@ -348,6 +355,7 @@ export class MarcoAgent {
               compactionCalls += c.modelCalls
               messages = c.history
               seenLen = messages.length
+              runStart = messages.length - protectedCount
               emit({ type: 'compaction_end', messagesRemoved: c.messagesRemoved, summaryTokens: c.usage.outputTokens, summaryText: c.summaryText })
               // Budgets are checked after summary calls too.
               noteUsage()
@@ -369,7 +377,12 @@ export class MarcoAgent {
 
         if (userHooks.beforeModelCall) {
           const out = await userHooks.beforeModelCall({ ...input, messages })
-          if (!out.abort) seenLen = out.messages.length
+          if (!out.abort) {
+            seenLen = out.messages.length
+            // The hook may drop or add messages: find the run's first one again.
+            const first = out.messages.indexOf(messages[runStart])
+            runStart = first >= 0 ? first : Math.min(runStart, seenLen)
+          }
           return out
         }
         return { messages }
