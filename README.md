@@ -191,7 +191,7 @@ const agent = new MarcoAgent({
 })
 ```
 
-`result.messages` is the compacted live history, `result.turnMessages` is every message appended this turn (including ones a mid-turn compaction folded away), and `result.compactions` lists each compaction. Without `compaction` config, nothing is compacted.
+`result.messages` is the compacted live history, `result.turnMessages` is every message appended this turn (including ones a mid-turn compaction folded away), and `result.compactions` lists each compaction. Without `compaction` config, nothing is compacted. Set `protectCurrentRun: true` to summarize only messages from before the current run.
 
 Full API: [`docs/compaction.md`](docs/compaction.md).
 

@@ -1,6 +1,6 @@
 {
   "name": "marco-agent",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "A simple, extensible AI agent built on marco-harness.",
   "type": "module",
   "main": "./dist/index.js",

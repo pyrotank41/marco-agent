@@ -150,13 +150,13 @@ describe('trigger', () => {
     expect(effectiveTrigger({ triggerAtInputTokens: 1234, contextWindow: 128_000 })).toBe(1234)
   })
 
-  it('estimate = (last assistant input + output + chars/4 after it) * 1.1', () => {
+  it('estimate = measured input + output, plus chars/4 after it with a 10% margin', () => {
     const msgs: Message[] = [
       user('x'),
       asst('a', [], 10_000), // 10_000 in + 10 out
       user('y'.repeat(400)), // 100 tokens
     ]
-    expect(estimateNextCallTokens(msgs)).toBe(Math.ceil((10_000 + 10 + 100) * 1.1))
+    expect(estimateNextCallTokens(msgs)).toBe(10_000 + 10 + Math.ceil(100 * 1.1))
   })
 
   it('falls back to a pure chars/4 estimate when there is no assistant message', () => {

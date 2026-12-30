@@ -11,6 +11,7 @@ export {
   planCompaction,
   performCompaction,
   isCompactionSummary,
+  midRunTrigger,
 } from './compaction.js'
 export { currentTimeTool } from './tools/current-time.js'
 export { toolFromZod, z, type ToolFromZodOptions } from './tool-from-zod.js'

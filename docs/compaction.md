@@ -26,7 +26,7 @@ const agent = new MarcoAgent({
 
 The effective trigger is `min(200_000, floor(triggerFraction * contextWindow))`, or `200_000` when `contextWindow` is unknown. An explicit `triggerAtInputTokens` overrides it.
 
-Before every model call the agent estimates the next call's input: the last assistant message's real `usage.inputTokens` (plus its output tokens) plus a chars/4 estimate of everything appended after it, with a 10% margin. With no assistant message yet it is a pure estimate. Assistant usage recorded before a compaction is stale and is ignored (the summary's `meta.keptMessages` marks it).
+Before every model call the agent estimates the next call's input: the last assistant message's real `usage.inputTokens` (plus its output tokens) plus a chars/4 estimate of everything appended after it. Only the estimated part gets a 10% margin. With no assistant message yet it is a pure estimate. Assistant usage recorded before a compaction is stale and is ignored (the summary's `meta.keptMessages` marks it).
 
 The check runs from the harness `beforeModelCall` hook, so it also fires **mid-turn**.
 
@@ -38,6 +38,25 @@ The kept tail is chosen by token budget (`keepRecentTokens`, at least `minKeepMe
 - it starts with a user message (the most recent user message before the tail is hoisted in front if needed), and the most recent user message is always kept.
 
 This works for one user message followed by hundreds of tool messages. The result is `[summary, user message, ...tail]`.
+
+## Keeping the current run whole
+
+By default a long run can have its own early messages summarized. To prevent that:
+
+```typescript
+compaction: {
+  contextWindow: 272_000,
+  protectCurrentRun: true,
+  midRunTriggerAtInputTokens: 244_800, // optional: interrupt a run only when the context is nearly used up
+  currentRunMessages: 0,               // optional: see below
+}
+```
+
+- `protectCurrentRun` summarizes only messages from before the run. Its prompt, replies, reasoning, provider state, tool calls and tool results stay exactly as they are, and `transformKept` never receives them.
+- `midRunTriggerAtInputTokens` replaces the trigger for every call after a run's first, and for every call of a resumed run. It never lowers the normal trigger.
+- `currentRunMessages` is for a resumed run: how many messages at the end of `history` already belong to it.
+
+When a run fills the window by itself there is nothing earlier to summarize. The call is then made as it is and the provider may refuse it. That is deliberate: the run's own work is never rewritten.
 
 ## Summarizing
 
